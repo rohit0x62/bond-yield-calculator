@@ -1,6 +1,6 @@
 # Bond Yield Calculator
 
-Full-stack bond yield calculator built with NestJS and React (TypeScript). Computes current yield, yield to maturity (YTM) via bisection, total interest earned, premium/discount classification, and a per-period cash flow schedule.
+Full-stack bond yield calculator built with NestJS and React (TypeScript). Computes current yield, yield to maturity (YTM) via bisection, total interest earned, premium/discount classification, and a per-period cash flow schedule. Supports multi-currency display (USD, AED, INR).
 
 ## Architecture
 
@@ -8,8 +8,10 @@ Full-stack bond yield calculator built with NestJS and React (TypeScript). Compu
 backend/
   src/
     bond/
-      controller   ← HTTP boundary (POST /bond/calculate)
-      service       ← orchestration (no math)
+      constants/
+        bond.config ← centralised limits, tolerances, supported currencies
+      controller    ← HTTP boundary (POST /bond/calculate)
+      service       ← orchestration, % → decimal conversion, defensive guards
       engine/
         bond-math   ← pure functions: YTM (bisection), current yield
         cashflow    ← pure function: cash flow schedule generator
@@ -22,7 +24,7 @@ frontend/
     types/          ← TypeScript interfaces mirroring backend DTOs
 ```
 
-**Design principle:** the `engine/` layer contains pure functions with zero framework dependencies. The service orchestrates them; the controller handles HTTP. Changing a formula never requires touching the controller, and swapping the transport layer never requires touching the math.
+**Design principle:** the `engine/` layer contains pure functions with zero framework dependencies. The service orchestrates them; the controller handles HTTP. All numeric limits live in `bond.config.ts` — the DTO, service, and engine all import from that single source. Changing a formula never requires touching the controller, and swapping the transport layer never requires touching the math.
 
 ## Formulas
 
@@ -43,7 +45,7 @@ YTM is the rate $r$ that satisfies $P = \text{BondPrice}(r)$. There is no closed
 | Symbol | Meaning |
 |--------|---------|
 | $FV$   | Face value |
-| $c$    | Annual coupon rate (decimal) |
+| $c$    | Annual coupon rate (decimal, converted from percentage input) |
 | $P$    | Market price |
 | $T$    | Years to maturity |
 | $k$    | Coupon frequency (1 = annual, 2 = semi-annual) |
@@ -57,19 +59,40 @@ YTM is the rate $r$ that satisfies $P = \text{BondPrice}(r)$. There is no closed
 | Convergence guarantee | Always converges if bracket is valid | Can diverge with poor initial guess |
 | Requires derivative | No | Yes |
 | Implementation complexity | Minimal | Moderate |
-| Speed | ~50 iterations for 1e-10 tolerance | ~5-8 iterations |
+| Speed | ~50 iterations for 1e-6 tolerance | ~5-8 iterations |
 | Debuggability | Trivial — bounds shrink monotonically | Harder to trace divergence |
 
 Bisection was chosen because reliability matters more than speed for a single-bond calculation that runs in < 1ms. It requires no derivative computation, never diverges, and is trivial to explain in an interview. The bounds `[-0.5, 10.0]` cover negative yields through extreme discount scenarios.
+
+## Input Validation & Safety
+
+All limits are centralised in `bond.config.ts`:
+
+| Field | Min | Max | Notes |
+|-------|-----|-----|-------|
+| `faceValue` | 1 | 1,000,000,000 | |
+| `annualCouponRate` | 0 | 100 | Percentage (e.g. `5` = 5%). Converted to decimal in the service. |
+| `marketPrice` | 1 | 1,000,000,000 | |
+| `yearsToMaturity` | 1 | 100 | Must be a whole number |
+| `couponFrequency` | — | — | Enum: `1` (annual) or `2` (semi-annual) |
+| `currency` | — | — | One of: `USD`, `AED`, `INR` |
+
+**Additional guards:**
+
+- Service rejects requests where `yearsToMaturity × couponFrequency > 1000` (prevents excessive memory allocation in the cash flow generator).
+- The cash flow generator independently enforces the same 1000-period cap (defense in depth).
+- The bisection solver is clamped: tolerance cannot go below `1e-6`, iterations cannot exceed `1000`. The `for` loop is structurally bounded — infinite loops are impossible.
+- Engine errors (non-convergence, unsolvable range) are caught in the service and re-thrown as HTTP 400 `BadRequestException`.
 
 ## Assumptions
 
 - Coupons are paid at fixed intervals (annual or semi-annual), equally spaced.
 - The bond pays face value at maturity (bullet repayment, no amortisation).
 - Settlement date defaults to today; all payment dates are derived by advancing calendar months.
-- `annualCouponRate` is passed as a decimal (e.g. `0.05` for 5%).
+- `annualCouponRate` is entered as a percentage (e.g. `5` for 5%). The service converts to decimal before passing to the engine.
 - `yearsToMaturity` is a positive integer.
 - YTM is annualised as `perPeriodRate × periodsPerYear` (simple convention, not compounded).
+- `currency` is display-level only — it does not affect calculations.
 
 ## Running the Project
 
@@ -114,14 +137,22 @@ npm test
 ```json
 {
   "faceValue": 1000,
-  "annualCouponRate": 0.05,
+  "annualCouponRate": 5,
   "marketPrice": 950,
   "yearsToMaturity": 5,
-  "couponFrequency": 2
+  "couponFrequency": 2,
+  "currency": "USD"
 }
 ```
 
-`couponFrequency`: `1` = annual, `2` = semi-annual.
+| Field | Type | Description |
+|-------|------|-------------|
+| `faceValue` | number | Par value of the bond (1–1,000,000,000) |
+| `annualCouponRate` | number | Annual coupon rate as a percentage, e.g. `5` = 5% (0–100) |
+| `marketPrice` | number | Current market price (1–1,000,000,000) |
+| `yearsToMaturity` | integer | Years until maturity (1–100) |
+| `couponFrequency` | integer | `1` = annual, `2` = semi-annual |
+| `currency` | string | Display currency: `USD`, `AED`, or `INR` |
 
 **Response**
 
@@ -154,7 +185,18 @@ npm test
       "cumulativeInterest": 250,
       "remainingPrincipal": 0
     }
-  ]
+  ],
+  "currency": "USD"
+}
+```
+
+**Error Response (400)**
+
+```json
+{
+  "message": ["faceValue must be <= 1000000000"],
+  "error": "Bad Request",
+  "statusCode": 400
 }
 ```
 
@@ -165,5 +207,6 @@ npm test
 | Backend | NestJS 10, TypeScript 5 |
 | Frontend | React 19, Vite 7, TypeScript 5 |
 | Validation | class-validator, class-transformer |
+| Configuration | Centralised `bond.config.ts` |
 | Docs | Swagger / OpenAPI 3 |
 | Tests | Jest, ts-jest |
